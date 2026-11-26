@@ -23,6 +23,7 @@
 #include "config.h"
 #include "libavutil/common.h"
 #include "libavutil/imgutils.h"
+#include "libavutil/mem.h"
 #include "libavutil/opt.h"
 #include "libavutil/pixdesc.h"
 #include "avcodec.h"
@@ -97,6 +98,13 @@ typedef struct NVJPEG2KContext {
     int                   has_unsupported_sig;
     AVCodecContext       *sw;
     int                   force_sw;
+
+    /* NVAPI DRS Power Management Mode state */
+    int                   nvapi_pstate_mode;    /* 0=Auto, 1=MaxPerf, -1=disabled */
+    int                   nvapi_applied;        /* 1 if we changed DRS setting */
+    uint32_t              nvapi_prev_mode;      /* previous DRS setting (for nvapi_restore) */
+    int                   nvapi_restore;        /* 1 = restore previous mode on close */
+    int                   nvapi_prev_exists;    /* setting was present before we changed it */
 } NVJPEG2KContext;
 
 static int load_sym(AVCodecContext *avctx, HMODULE dll,
@@ -206,6 +214,519 @@ static HMODULE load_nvjpeg_dll(void)
             return self;
     }
     return NULL;
+}
+
+#define PSTATE_ID 0x1057EB71
+#define NVAPI_OK 0
+
+typedef void* (*NvAPI_QueryInterface_t)(uint32_t offset);
+typedef int (*NvAPI_Initialize_t)(void);
+typedef int (*NvAPI_DRS_CreateSession_t)(void **hSession);
+typedef int (*NvAPI_DRS_DestroySession_t)(void *hSession);
+typedef int (*NvAPI_DRS_LoadSettings_t)(void *hSession);
+typedef int (*NvAPI_DRS_SaveSettings_t)(void *hSession);
+typedef int (*NvAPI_DRS_FindProfileByName_t)(void *hSession, const wchar_t *profileName, void **hProfile);
+typedef int (*NvAPI_DRS_CreateProfile_t)(void *hSession, void *pProfile, void **hProfile);
+typedef int (*NvAPI_DRS_FindApplicationByName_t)(void *hSession, const wchar_t *appName, void **hProfile, void *pApp);
+typedef int (*NvAPI_DRS_CreateApplication_t)(void *hSession, void *hProfile, void *pApp);
+typedef int (*NvAPI_DRS_GetSetting_t)(void *hSession, void *hProfile, uint32_t settingId, void *pSetting);
+typedef int (*NvAPI_DRS_SetSetting_t)(void *hSession, void *hProfile, void *pSetting);
+typedef int (*NvAPI_DRS_DeleteProfileSetting_t)(void *hSession, void *hProfile, uint32_t settingId);
+
+#pragma pack(push, 8)
+typedef struct {
+    uint32_t valueLength;
+    uint8_t  valueData[4096];
+} NVDRS_BINARY_SETTING;
+
+typedef struct {
+    uint32_t version;
+    wchar_t  settingName[2048];
+    uint32_t settingId;
+    uint32_t settingType;
+    uint32_t settingLocation;
+    uint32_t isCurrentPredefined;
+    uint32_t isPredefinedValid;
+    union {
+        uint32_t             u32;
+        NVDRS_BINARY_SETTING bin;
+        wchar_t              wsz[2048];
+        float                f32;
+    } predefined;
+    union {
+        uint32_t             u32;
+        NVDRS_BINARY_SETTING bin;
+        wchar_t              wsz[2048];
+        float                f32;
+    } current;
+} NVDRS_SETTING;
+
+typedef struct {
+    uint32_t version;
+    wchar_t  profileName[2048];
+    uint32_t gpuSupport;
+    uint32_t isPredefined;
+    uint32_t numOfApps;
+    uint32_t numOfSettings;
+} NVDRS_PROFILE;
+
+typedef struct {
+    uint32_t version;
+    uint32_t isPredefined;
+    wchar_t  appName[2048];
+    wchar_t  userFriendlyName[2048];
+    wchar_t  launcher[2048];
+    wchar_t  fileInFolder[2048];
+    uint32_t flags;
+    wchar_t  commandLine[2048];
+} NVDRS_APPLICATION;
+#pragma pack(pop)
+
+/* Clean status prefixes for mpv OSD & terminal console */
+#define NVAPI_PREFIX_OK   "[OK] "
+#define NVAPI_PREFIX_WARN "[WARN] "
+#define NVAPI_PREFIX_ERR  "[ERR] "
+
+/* ------------------------------------------------------------------------
+ * NVAPI DRS: "Power management mode" for this executable
+ *
+ * Differences from the previous implementation:
+ *  - The driver profile is bound to the executable FILE NAME ("mpv.exe"),
+ *    not to a lowercased/slash-converted full path, so it keeps working when
+ *    the player folder is moved.
+ *  - Lookup order: full path (what the driver would really apply) ->
+ *    file name -> create our own profile + application entry.
+ *  - Every NVAPI call that matters is checked; "[OK]" is printed only when
+ *    the setting really is stored in a profile bound to this executable.
+ *  - The mode is NOT reverted on close by default (option nvapi_restore=1
+ *    re-enables the old behaviour). Reverting made the profile Adaptive again
+ *    right after every run, so the next launch never started with MaxPerf.
+ *  - Applied once per process (mpv reopens the decoder for every file).
+ * ------------------------------------------------------------------------ */
+
+#define NVAPI_PATH_MAX 2048
+
+typedef struct NvApiDrs {
+    HMODULE                           dll;
+    NvAPI_Initialize_t                Initialize;
+    NvAPI_DRS_CreateSession_t         CreateSession;
+    NvAPI_DRS_DestroySession_t        DestroySession;
+    NvAPI_DRS_LoadSettings_t          LoadSettings;
+    NvAPI_DRS_SaveSettings_t          SaveSettings;
+    NvAPI_DRS_FindProfileByName_t     FindProfileByName;
+    NvAPI_DRS_CreateProfile_t         CreateProfile;
+    NvAPI_DRS_FindApplicationByName_t FindApplicationByName;
+    NvAPI_DRS_CreateApplication_t     CreateApplication;
+    NvAPI_DRS_GetSetting_t            GetSetting;
+    NvAPI_DRS_SetSetting_t            SetSetting;
+    NvAPI_DRS_DeleteProfileSetting_t  DeleteProfileSetting; /* optional */
+    void                             *session;
+} NvApiDrs;
+
+/* Mode already applied in this process, -100 = nothing applied yet. */
+static volatile LONG g_nvapi_applied_mode = -100;
+
+static void nvapi_close(NvApiDrs *n)
+{
+    if (n->session && n->DestroySession)
+        n->DestroySession(n->session);
+    if (n->dll)
+        FreeLibrary(n->dll);
+    memset(n, 0, sizeof(*n));
+}
+
+/* Loads nvapi64.dll, resolves DRS entry points, opens a DRS session and
+ * loads the driver settings database. Returns 0 on success. */
+static int nvapi_open(AVCodecContext *avctx, NvApiDrs *n)
+{
+    NvAPI_QueryInterface_t qi;
+    int st;
+
+    memset(n, 0, sizeof(*n));
+
+    /* System32 only: no PATH/application-directory search (DLL planting) */
+    n->dll = LoadLibraryExW(L"nvapi64.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!n->dll) {
+        av_log(avctx, AV_LOG_WARNING,
+               "nvjpeg2k: " NVAPI_PREFIX_WARN "NVIDIA Power Mode: Unavailable (nvapi64.dll not found)\n");
+        return -1;
+    }
+
+    qi = (NvAPI_QueryInterface_t)GetProcAddress(n->dll, "nvapi_QueryInterface");
+    if (!qi) {
+        av_log(avctx, AV_LOG_WARNING,
+               "nvjpeg2k: " NVAPI_PREFIX_ERR "NVIDIA Power Mode: Failed (nvapi_QueryInterface missing)\n");
+        nvapi_close(n);
+        return -1;
+    }
+
+    n->Initialize            = (NvAPI_Initialize_t)qi(0x0150E828);
+    n->CreateSession         = (NvAPI_DRS_CreateSession_t)qi(0x0694D52E);
+    n->DestroySession        = (NvAPI_DRS_DestroySession_t)qi(0xDAD9CFF8);
+    n->LoadSettings          = (NvAPI_DRS_LoadSettings_t)qi(0x375DBD6B);
+    n->SaveSettings          = (NvAPI_DRS_SaveSettings_t)qi(0xFCBC7E14);
+    n->FindProfileByName     = (NvAPI_DRS_FindProfileByName_t)qi(0x7E4A9A0B);
+    n->CreateProfile         = (NvAPI_DRS_CreateProfile_t)qi(0xCC176068);
+    n->FindApplicationByName = (NvAPI_DRS_FindApplicationByName_t)qi(0xEEE566B2);
+    n->CreateApplication     = (NvAPI_DRS_CreateApplication_t)qi(0x4347A9DE);
+    n->GetSetting            = (NvAPI_DRS_GetSetting_t)qi(0x73BF8338);
+    n->SetSetting            = (NvAPI_DRS_SetSetting_t)qi(0x577DD202);
+    n->DeleteProfileSetting  = (NvAPI_DRS_DeleteProfileSetting_t)qi(0xE4A26362);
+
+    if (!n->Initialize || !n->CreateSession || !n->DestroySession ||
+        !n->LoadSettings || !n->SaveSettings || !n->GetSetting ||
+        !n->SetSetting || !n->FindApplicationByName ||
+        !n->CreateProfile || !n->CreateApplication) {
+        av_log(avctx, AV_LOG_WARNING,
+               "nvjpeg2k: " NVAPI_PREFIX_ERR "NVIDIA Power Mode: Failed (DRS entry points unresolved)\n");
+        nvapi_close(n);
+        return -1;
+    }
+
+    st = n->Initialize();
+    if (st != NVAPI_OK) {
+        av_log(avctx, AV_LOG_WARNING,
+               "nvjpeg2k: " NVAPI_PREFIX_ERR "NVIDIA Power Mode: Failed (NvAPI_Initialize=%d)\n", st);
+        nvapi_close(n);
+        return -1;
+    }
+    st = n->CreateSession(&n->session);
+    if (st != NVAPI_OK) {
+        n->session = NULL;
+        av_log(avctx, AV_LOG_WARNING,
+               "nvjpeg2k: " NVAPI_PREFIX_ERR "NVIDIA Power Mode: Failed (CreateSession=%d)\n", st);
+        nvapi_close(n);
+        return -1;
+    }
+    st = n->LoadSettings(n->session);
+    if (st != NVAPI_OK) {
+        av_log(avctx, AV_LOG_WARNING,
+               "nvjpeg2k: " NVAPI_PREFIX_ERR "NVIDIA Power Mode: Failed (LoadSettings=%d)\n", st);
+        nvapi_close(n);
+        return -1;
+    }
+    return 0;
+}
+
+/* Full path of the host executable and a pointer to its file name part. */
+static int nvapi_get_exe(AVCodecContext *avctx, wchar_t *full, DWORD cap,
+                         const wchar_t **base)
+{
+    DWORD len = GetModuleFileNameW(NULL, full, cap);
+    const wchar_t *s;
+
+    if (!len || len >= cap) {
+        av_log(avctx, AV_LOG_WARNING,
+               "nvjpeg2k: " NVAPI_PREFIX_ERR "NVIDIA Power Mode: Failed (GetModuleFileName)\n");
+        return -1;
+    }
+    *base = full;
+    for (s = full; *s; s++)
+        if (*s == L'\\' || *s == L'/')
+            *base = s + 1;
+    return **base ? 0 : -1;
+}
+
+static void nvapi_wide_to_utf8(const wchar_t *w, char *out, int cap)
+{
+    if (!WideCharToMultiByte(CP_UTF8, 0, w, -1, out, cap, NULL, NULL))
+        out[0] = 0;
+}
+
+/* One DRS lookup. For a full path the driver answers with the profile it
+ * would really apply to that exact executable. */
+static int nvapi_find_by_name(NvApiDrs *n, const wchar_t *name, void **profile)
+{
+    NVDRS_APPLICATION *app = av_mallocz(sizeof(*app));
+    void *p = NULL;
+    int ok = 0;
+
+    if (!app)
+        return -1;
+    app->version = sizeof(*app) | (4 << 16);
+    if (n->FindApplicationByName(n->session, name, &p, app) == NVAPI_OK && p) {
+        *profile = p;
+        ok = 1;
+    }
+    av_free(app);
+    return ok ? 0 : -1;
+}
+
+/* NVAPI docs: "provide a fully qualified path of the type
+ * c:/Folder1/Folder2/App.exe" - with a full path the call returns the profile
+ * the driver will apply to that exact executable. Try that form first, then
+ * the raw Windows path. */
+static int nvapi_find_by_path(NvApiDrs *n, const wchar_t *full, void **profile)
+{
+    wchar_t fs[NVAPI_PATH_MAX];
+    size_t i;
+
+    for (i = 0; full[i] && i < NVAPI_PATH_MAX - 1; i++)
+        fs[i] = (full[i] == L'\\') ? L'/' : full[i];
+    fs[i] = 0;
+
+    if (nvapi_find_by_name(n, fs, profile) == 0)
+        return 0;
+    return nvapi_find_by_name(n, full, profile);
+}
+
+/* Full path first, then bare file name. */
+static int nvapi_find_profile(NvApiDrs *n, const wchar_t *full,
+                              const wchar_t *base, void **profile)
+{
+    if (nvapi_find_by_path(n, full, profile) == 0)
+        return 0;
+    return nvapi_find_by_name(n, base, profile);
+}
+
+/* Reads the effective power mode of the profile that the driver resolves
+ * for `name`. Returns 0 on success. */
+static int nvapi_read_mode(NvApiDrs *n, const wchar_t *full, uint32_t *val)
+{
+    NVDRS_SETTING *s;
+    void *p = NULL;
+    int ok = -1;
+
+    if (nvapi_find_by_path(n, full, &p) < 0)
+        return -1;
+    s = av_mallocz(sizeof(*s));
+    if (!s)
+        return -1;
+    s->version = sizeof(*s) | (1 << 16);
+    if (n->GetSetting(n->session, p, PSTATE_ID, s) == NVAPI_OK) {
+        *val = s->current.u32;
+        ok = 0;
+    }
+    av_free(s);
+    return ok;
+}
+
+/* Returns a profile bound to this executable, creating profile and
+ * application entry (by file name) when none exists. */
+static int nvapi_ensure_profile(AVCodecContext *avctx, NvApiDrs *n,
+                                const wchar_t *full, const wchar_t *base,
+                                void **profile, int *created)
+{
+    wchar_t pname[NVAPI_PATH_MAX];
+    NVDRS_PROFILE prof;
+    NVDRS_APPLICATION *app;
+    int st = -1;
+
+    *created = 0;
+    *profile = NULL;
+
+    if (nvapi_find_profile(n, full, base, profile) == 0)
+        return 0;
+
+    /* Our own profile, reused if it exists but lost its application entry */
+    wcscpy(pname, L"FFmpeg nvjpeg2k - ");
+    wcsncat(pname, base, NVAPI_PATH_MAX - wcslen(pname) - 1);
+
+    if (n->FindProfileByName)
+        st = n->FindProfileByName(n->session, pname, profile);
+    if (st != NVAPI_OK || !*profile) {
+        *profile = NULL;
+        memset(&prof, 0, sizeof(prof));
+        prof.version = sizeof(prof) | (1 << 16);
+        wcsncpy(prof.profileName, pname, 2047);
+        prof.gpuSupport = 0x7;
+        st = n->CreateProfile(n->session, &prof, profile);
+        if (st != NVAPI_OK || !*profile) {
+            av_log(avctx, AV_LOG_WARNING,
+                   "nvjpeg2k: " NVAPI_PREFIX_ERR "NVIDIA Power Mode: Failed (CreateProfile=%d)\n", st);
+            *profile = NULL;
+            return -1;
+        }
+    }
+
+    app = av_mallocz(sizeof(*app));
+    if (!app)
+        return -1;
+    app->version = sizeof(*app) | (4 << 16);
+    wcsncpy(app->appName, base, 2047);
+    wcsncpy(app->userFriendlyName, base, 2047);
+    st = n->CreateApplication(n->session, *profile, app);
+    av_free(app);
+    if (st != NVAPI_OK) {
+        av_log(avctx, AV_LOG_WARNING,
+               "nvjpeg2k: " NVAPI_PREFIX_ERR "NVIDIA Power Mode: Failed (CreateApplication=%d)\n", st);
+        *profile = NULL;
+        return -1;
+    }
+    *created = 1;
+    return 0;
+}
+
+static void nvapi_apply_pstate(AVCodecContext *avctx, NVJPEG2KContext *ctx, int mode)
+{
+    NvApiDrs n;
+    wchar_t full[NVAPI_PATH_MAX];
+    const wchar_t *base = NULL;
+    void *profile = NULL;
+    NVDRS_SETTING *setting;
+    uint32_t prev = 0, resolved = 0;
+    int created = 0, changed = 0, st, verified, rr;
+    char exe8[512];
+
+    if (mode < 0) {
+        av_log(avctx, AV_LOG_WARNING,
+               "nvjpeg2k: " NVAPI_PREFIX_WARN "NVIDIA Power Mode: Skipped (disabled via nvapi_pstate=-1)\n");
+        return;
+    }
+
+    /* mpv reopens the decoder per file: apply once per process unless the
+     * previous mode must be restored on every close. */
+    if (!ctx->nvapi_restore && g_nvapi_applied_mode == mode) {
+        av_log(avctx, AV_LOG_VERBOSE,
+               "nvjpeg2k: NVIDIA Power Mode %d already applied in this process\n", mode);
+        return;
+    }
+
+    if (nvapi_open(avctx, &n) < 0)
+        return;
+
+    if (nvapi_get_exe(avctx, full, NVAPI_PATH_MAX, &base) < 0) {
+        nvapi_close(&n);
+        return;
+    }
+    nvapi_wide_to_utf8(base, exe8, sizeof(exe8));
+
+    if (nvapi_ensure_profile(avctx, &n, full, base, &profile, &created) < 0) {
+        av_log(avctx, AV_LOG_WARNING,
+               "nvjpeg2k: " NVAPI_PREFIX_WARN "NVIDIA Power Mode: Could not locate/create app profile for %s\n", exe8);
+        nvapi_close(&n);
+        return;
+    }
+
+    setting = av_mallocz(sizeof(*setting));
+    if (!setting) {
+        nvapi_close(&n);
+        return;
+    }
+
+    setting->version = sizeof(*setting) | (1 << 16);
+    st = n.GetSetting(n.session, profile, PSTATE_ID, setting);
+    ctx->nvapi_prev_exists = (st == NVAPI_OK);
+    prev = (st == NVAPI_OK) ? setting->current.u32 : 0; /* 0 = Adaptive */
+
+    if (st != NVAPI_OK || prev != (uint32_t)mode) {
+        memset(setting, 0, sizeof(*setting));
+        setting->version     = sizeof(*setting) | (1 << 16);
+        setting->settingId   = PSTATE_ID;
+        setting->settingType = 0; /* NVDRS_DWORD_TYPE */
+        setting->current.u32 = (uint32_t)mode;
+        st = n.SetSetting(n.session, profile, setting);
+        if (st != NVAPI_OK) {
+            av_log(avctx, AV_LOG_WARNING,
+                   "nvjpeg2k: " NVAPI_PREFIX_ERR "NVIDIA Power Mode: Failed (SetSetting=%d)\n", st);
+            av_free(setting);
+            nvapi_close(&n);
+            return;
+        }
+        changed = 1;
+    }
+    av_free(setting);
+
+    /* Persist when the setting changed OR a new application entry was added
+     * (the old code skipped saving in the second case). */
+    if (changed || created) {
+        st = n.SaveSettings(n.session);
+        if (st != NVAPI_OK) {
+            av_log(avctx, AV_LOG_WARNING,
+                   "nvjpeg2k: " NVAPI_PREFIX_ERR "NVIDIA Power Mode: Failed (SaveSettings=%d; "
+                   "administrator rights may be required)\n", st);
+            nvapi_close(&n);
+            return;
+        }
+    }
+    nvapi_close(&n);
+
+    ctx->nvapi_prev_mode = prev;
+    ctx->nvapi_applied   = changed;
+    InterlockedExchange(&g_nvapi_applied_mode, mode);
+
+    /* Verify from a FRESH session what the driver resolves for this exact
+     * executable path - this is what will really be applied to the process,
+     * so "[OK]" below is only printed when the binding is confirmed. */
+    verified = 0;
+    rr = -1;
+    if (nvapi_open(avctx, &n) == 0) {
+        rr = nvapi_read_mode(&n, full, &resolved);
+        if (rr == 0 && resolved == (uint32_t)mode)
+            verified = 1;
+        nvapi_close(&n);
+    }
+
+    if (verified) {
+        av_log(avctx, AV_LOG_WARNING,
+               "nvjpeg2k: " NVAPI_PREFIX_OK "NVIDIA Power Mode: mode %d %s for %s (prev: %u%s, verified for exe path)%s\n",
+               mode, (changed || created) ? "saved" : "already set", exe8,
+               (unsigned)prev, created ? ", new profile created" : "",
+               (changed || created) ?
+               ". The driver may apply it only to processes started after this change - "
+               "restart the player if frame drops persist" : "");
+    } else {
+        char res[48];
+        if (rr == 0)
+            snprintf(res, sizeof(res), "mode %u", (unsigned)resolved);
+        else
+            snprintf(res, sizeof(res), "no profile found");
+        av_log(avctx, AV_LOG_WARNING,
+               "nvjpeg2k: " NVAPI_PREFIX_WARN "NVIDIA Power Mode: mode %d written for %s but NOT confirmed for the "
+               "exe path (driver resolves it to: %s) - it may not apply to this process\n",
+               mode, exe8, res);
+    }
+}
+
+static void nvapi_restore_pstate(AVCodecContext *avctx, NVJPEG2KContext *ctx)
+{
+    NvApiDrs n;
+    wchar_t full[NVAPI_PATH_MAX];
+    const wchar_t *base = NULL;
+    void *profile = NULL;
+    NVDRS_SETTING *setting;
+
+    /* Only when explicitly requested (nvapi_restore=1) and only if this
+     * instance actually changed the setting. */
+    if (!ctx->nvapi_restore || !ctx->nvapi_applied)
+        return;
+
+    if (nvapi_open(avctx, &n) < 0)
+        return;
+
+    if (nvapi_get_exe(avctx, full, NVAPI_PATH_MAX, &base) < 0 ||
+        nvapi_find_profile(&n, full, base, &profile) < 0) {
+        nvapi_close(&n);
+        return;
+    }
+
+    if (!ctx->nvapi_prev_exists && n.DeleteProfileSetting) {
+        /* The profile had no explicit value: remove ours instead of
+         * leaving an explicit "Adaptive" behind. */
+        if (n.DeleteProfileSetting(n.session, profile, PSTATE_ID) == NVAPI_OK &&
+            n.SaveSettings(n.session) == NVAPI_OK)
+            av_log(avctx, AV_LOG_WARNING,
+                   "nvjpeg2k: " NVAPI_PREFIX_OK "NVIDIA Power Mode: Removed override, profile default restored\n");
+    } else {
+        setting = av_mallocz(sizeof(*setting));
+        if (setting) {
+            setting->version     = sizeof(*setting) | (1 << 16);
+            setting->settingId   = PSTATE_ID;
+            setting->settingType = 0; /* NVDRS_DWORD_TYPE */
+            setting->current.u32 = ctx->nvapi_prev_mode;
+            if (n.SetSetting(n.session, profile, setting) == NVAPI_OK &&
+                n.SaveSettings(n.session) == NVAPI_OK) {
+                av_log(avctx, AV_LOG_WARNING,
+                       "nvjpeg2k: " NVAPI_PREFIX_OK "NVIDIA Power Mode: Restored previous power mode (%u)\n",
+                       (unsigned)ctx->nvapi_prev_mode);
+            }
+            av_free(setting);
+        }
+    }
+
+    ctx->nvapi_applied = 0;
+    InterlockedExchange(&g_nvapi_applied_mode, -100);
+    nvapi_close(&n);
 }
 
 static void free_device_mem(NVJPEG2KContext *ctx)
@@ -1021,6 +1542,10 @@ static av_cold int nvjpeg2k_decode_init(AVCodecContext *avctx)
         return AVERROR_DECODER_NOT_FOUND;
     }
 
+    /* Set the power mode BEFORE this process creates its CUDA context, so the
+     * driver sees the profile as early as possible. */
+    nvapi_apply_pstate(avctx, ctx, ctx->nvapi_pstate_mode);
+
     cr = ctx->fn.Init(0);
     if (cr != CUDA_SUCCESS) {
         av_log(avctx, AV_LOG_ERROR, "nvjpeg2k: cuInit failed (%d)\n", (int)cr);
@@ -1068,6 +1593,7 @@ static av_cold int nvjpeg2k_decode_init(AVCodecContext *avctx)
     av_log(avctx, AV_LOG_INFO,
            "nvjpeg2k: GPU JPEG 2000 decoder ready (nvJPEG2000 %d.%d.%d, CUDA device %d)\n",
            major, minor, patch, ctx->gpu_device);
+
     return 0;
 }
 
@@ -1400,6 +1926,10 @@ static av_cold int nvjpeg2k_decode_close(AVCodecContext *avctx)
         FreeLibrary(ctx->nvjpeg2k_dll);
         ctx->nvjpeg2k_dll = NULL;
     }
+
+    /* Optionally restore GPU Power Management Mode (nvapi_restore=1) */
+    nvapi_restore_pstate(avctx, ctx);
+
     return 0;
 }
 
@@ -1408,6 +1938,8 @@ static av_cold int nvjpeg2k_decode_close(AVCodecContext *avctx)
 typedef struct NVJPEG2KContext {
     AVClass *av_class;
     int      gpu_device;
+    int      nvapi_pstate_mode;
+    int      nvapi_restore;
 } NVJPEG2KContext;
 
 static av_cold int nvjpeg2k_decode_init(AVCodecContext *avctx)
@@ -1445,6 +1977,10 @@ static void nvjpeg2k_decode_flush(AVCodecContext *avctx)
 static const AVOption options[] = {
     { "gpu", "NVIDIA GPU index", OFFSET(gpu_device), AV_OPT_TYPE_INT,
       { .i64 = 0 }, 0, 15, FLAGS },
+    { "nvapi_pstate", "NVAPI power management mode (0=Adaptive, 1=MaxPerf, -1=Disabled)",
+      OFFSET(nvapi_pstate_mode), AV_OPT_TYPE_INT, { .i64 = 1 }, -1, 5, FLAGS },
+    { "nvapi_restore", "Restore the previous NVAPI power mode when the decoder closes (0=keep, 1=restore)",
+      OFFSET(nvapi_restore), AV_OPT_TYPE_INT, { .i64 = 0 }, 0, 1, FLAGS },
     { NULL },
 };
 
