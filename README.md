@@ -1,4 +1,4 @@
-# mpv — AC-4, NVIDIA nvJPEG2000, VVdeC & AV2 (Windows x64)
+# MPV-Andromeda — AC-4, NVIDIA nvJPEG2000, VVdeC & AV2 (Windows x64)
 
 [![Build](https://img.shields.io/badge/build-1.9.0-blue?style=flat-square)](https://github.com/AdventurerRussia/mpv-ac4-nvJPEG2000-VVdeC/releases)
 [![mpv](https://img.shields.io/badge/mpv-0.42.0--dev-orange?style=flat-square)](https://github.com/mpv-player/mpv)
