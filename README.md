@@ -1,6 +1,6 @@
-# mpv — AC-4, NVIDIA nvJPEG2000 & VVdeC (Windows x64)
+# mpv — AC-4, NVIDIA nvJPEG2000, VVdeC & AV2 (Windows x64)
 
-[![Build](https://img.shields.io/badge/build-1.8.0-blue?style=flat-square)](https://github.com/AdventurerRussia/mpv-ac4-nvJPEG2000-VVdeC/releases)
+[![Build](https://img.shields.io/badge/build-1.9.0-blue?style=flat-square)](https://github.com/AdventurerRussia/mpv-ac4-nvJPEG2000-VVdeC/releases)
 [![mpv](https://img.shields.io/badge/mpv-0.42.0--dev-orange?style=flat-square)](https://github.com/mpv-player/mpv)
 [![FFmpeg](https://img.shields.io/badge/FFmpeg-9.0.2-red?style=flat-square)](https://github.com/FFmpeg/FFmpeg/tree/release/9.0)
 [![VVdeC](https://img.shields.io/badge/VVdeC-3.4.0--dev-blue?style=flat-square)](https://github.com/fraunhoferhhi/vvdec)
@@ -10,14 +10,16 @@
 [![Dolby AC-4](https://img.shields.io/badge/audio-Dolby%20AC--4-success?style=flat-square)](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319001/01.03.01_60/ts_10319001v010301p.pdf)
 [![NVIDIA nvJPEG2000](https://img.shields.io/badge/video-NVIDIA%20nvJPEG2000-76B900?style=flat-square&logo=nvidia&logoColor=white)](https://developer.nvidia.com/nvjpeg2000)
 [![H.266 / VVC](https://img.shields.io/badge/video-H.266%20%2F%20VVC-2962FF?style=flat-square)](https://github.com/fraunhoferhhi/vvdec)
+[![AV2 / dav2d](https://img.shields.io/badge/video-AV2%20%2F%20dav2d-FF6D00?style=flat-square)](https://code.videolan.org/videolan/dav2d)
 [![Windows x64](https://img.shields.io/badge/platform-Windows%20x64-informational?style=flat-square)](https://github.com/AdventurerRussia/mpv-ac4-nvJPEG2000-VVdeC/releases)
 [![GPLv3](https://img.shields.io/badge/license-GPLv3-green?style=flat-square)](https://www.gnu.org/licenses/gpl-3.0.html)
 
-A custom **Windows x64 build of [mpv](https://github.com/mpv-player/mpv)** that extends the FFmpeg-based playback pipeline with three additional decoding capabilities:
+A custom **Windows x64 build of [mpv](https://github.com/mpv-player/mpv)** that extends the FFmpeg-based playback pipeline with four additional decoding capabilities:
 
 - **Dolby AC-4 audio** — native decoding integrated into a custom FFmpeg build, including stereo and multichannel presentations.
 - **JPEG 2000 video on NVIDIA GPUs** — an optional CUDA-based decoder powered by **NVIDIA nvJPEG2000**, including support for Digital Cinema XYZ 12-bit (`AV_PIX_FMT_XYZ12LE`) and supported RGB, YUV and grayscale formats. The standard FFmpeg software decoder remains available as a fallback.
 - **H.266 / VVC video** — software decoding through **Fraunhofer HHI VVdeC** (`libvvdec`). A small mpv codec-priority patch makes VVdeC the preferred software decoder when hardware VVC decoding is unavailable; FFmpeg's native `vvc` decoder remains selectable.
+- **AV2 video (`dav2d`)** — next-generation AV2 software decoding through VideoLAN's **[dav2d](https://code.videolan.org/videolan/dav2d)** (`libdav2d`), statically linked into FFmpeg with `av2_parser` and IVF (`AV02`), Matroska (`V_AV2`), and MP4 (`av02`) container support.
 
 The build combines **mpv v0.42.0-dev** (commit [`bb4823e`](https://github.com/mpv-player/mpv/commit/bb4823e5f0eb92a830242e60dfdcc50d1f2e0410)) with a patched **FFmpeg 9.0.2** and the component versions listed above. It is distributed as a portable package, with the required runtime libraries included.
 
@@ -48,6 +50,10 @@ The optional `jpeg2000_nvjpeg` decoder uses NVIDIA's **nvJPEG2000** library and 
 
 **[VVdeC](https://github.com/fraunhoferhhi/vvdec)** is integrated into FFmpeg as `libvvdec`. The accompanying mpv patch changes software decoder priority so that `libvvdec` is preferred over FFmpeg's native `vvc` decoder when no suitable hardware decoder is available. The native decoder remains available and can be forced with `--vd=vvc`.
 
+### VideoLAN dav2d for AV2
+
+**[dav2d](https://code.videolan.org/videolan/dav2d)** is integrated into FFmpeg as `libdav2d` (statically linked into `avcodec-63.dll` with x86-64 AVX2/AVX-512 SIMD optimizations). It supports 8-, 10-, and 12-bit AV2 streams across I400/I420/I422/I444/RGB layouts, along with `av2_parser` for keyframe detection and IVF (`AV02`), Matroska (`V_AV2`), and MP4 (`av02`) demuxing/muxing.
+
 ### Component Versions
 
 | Component | Version | Role |
@@ -55,6 +61,7 @@ The optional `jpeg2000_nvjpeg` decoder uses NVIDIA's **nvJPEG2000** library and 
 | [mpv](https://github.com/mpv-player/mpv) | `v0.42.0-dev` (`bb4823e`) | Media player |
 | [FFmpeg](https://github.com/FFmpeg/FFmpeg/tree/release/9.0) | `n9.0.2` | Patched decoding and media framework |
 | [VVdeC](https://github.com/fraunhoferhhi/vvdec) | `3.4.0-dev` | H.266 / VVC software decoder |
+| [dav2d](https://code.videolan.org/videolan/dav2d) | `1.0.0` (`0.0.1`) | AV2 software decoder (`libdav2d`, statically linked) |
 | [libplacebo](https://github.com/haasn/libplacebo) | `v7.387.0` | GPU rendering and video processing |
 | [libass](https://github.com/libass/libass) | `0.17.4` | Subtitle rendering |
 | [NVIDIA nvJPEG2000](https://developer.nvidia.com/nvjpeg2000) | `0.12.0` (`0.12.0.58`) | JPEG 2000 GPU decoder runtime (`nvjpeg2k_0.dll`) |
@@ -119,6 +126,8 @@ The package includes **41 DLL files**, including the custom FFmpeg libraries, `l
    Integration of [Fraunhofer HHI VVdeC](https://github.com/fraunhoferhhi/vvdec) as a software H.266/VVC decoder (`libvvdec`). This is the official Fraunhofer patch (`v9-libvvdec.patch`) adapted for FFmpeg 9.0.2 — it registers `const FFCodec ff_libvvdec_decoder` in `allcodecs.c`, adds `--enable-libvvdec` to `configure`, and links via `pkg-config libvvdec`. Build VVdeC from source first (`-DBUILD_SHARED_LIBS=ON -DVVDEC_ENABLE_LINK_TIME_OPT=OFF`) and install to sysroot before running FFmpeg configure.
 
    **mpv decoder priority patch** (`patches/mpv-0.42.0-libvvdec-priority.patch`): Modifies `common/codecs.c` to prefer `libvvdec` over the FFmpeg native `vvc` decoder when no hardware VVC decoder is available. When GPU hwdec does not support VVC (which is the case on virtually all current consumer GPUs), mpv will automatically select `libvvdec` as the first software fallback. The native `vvc` decoder remains available as a secondary fallback, or can be forced with `--vd=vvc`.
+7. **`libavcodec/libdav2d.c` & `av2_parser.c`**:
+   Integration of VideoLAN's [dav2d](https://code.videolan.org/videolan/dav2d) as an AV2 software decoder (`libdav2d`, `AV_CODEC_ID_AV2`). Compiled as a static library via Meson/Ninja + NASM and linked into `avcodec-63.dll` with `--enable-libdav2d`. Supports zero-copy aligned frame allocation (`DAV2D_PICTURE_ALIGNMENT = 64`), 8/10/12-bit YUV/Grayscale/RGB formats, `Dav2dContentInterpretation` color/SAR/framerate metadata, HDR10/ITU-T T.35 side data, and monotonic PTS tracking for multi-frame / `show_existing_frame` packets (preventing timestamp stalls in `mpv`). `av2_parser.c` detects AV2 keyframe OBUs (`OBU_CLOSED_LOOP_KF` / `OBU_OPEN_LOOP_KF`) for remuxing, and container tags `AV02` (IVF/RIFF), `V_AV2` (Matroska in FFmpeg and `mpv/demux/demux_mkv.c`), and `av02` (MP4/ISOBMFF) are registered.
 
 ---
 
