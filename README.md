@@ -75,7 +75,8 @@ MPV-AC4-nvJPEG2000-Windows-x64/
 ├── installer/           # Windows file-association scripts
 │   ├── mpv-install.bat
 │   └── mpv-uninstall.bat
-├── portable_config/     # mpv portable configuration directory
+├── fonts/               # Custom fonts directory
+├── mpv/                 # mpv configuration directory (mpv.conf, input.conf, fonts.conf)
 ├── script-opts/         # Script configuration files
 ├── scripts/             # Lua and JavaScript scripts
 ├── shaders/             # GPU shader files
@@ -111,6 +112,9 @@ The package includes **41 DLL files**, including the custom FFmpeg libraries, `l
    - **Chroma subsampling changes**: 4:2:0, 4:2:2, 4:4:0, and 4:4:4.
    - **Resolution changes**: arbitrary width and height updates validated through `av_image_check_size2` and `ff_set_dimensions`.
    Downstream players (mpv `vo`) and filter chains (`vf`) dynamically reconfigure upon receiving the updated frame properties without requiring manual decoder restart.
+
+   **NVIDIA Power Management Mode (NVAPI DRS)**:
+   To prevent GPU clock downclocking and micro-stutter during playback, `nvjpeg2kdec` dynamically loads `nvapi64.dll` from `System32` and configures **"Prefer Maximum Performance"** (`0x1057EB71 = 1`) once per process before `cuInit`. The driver profile (`FFmpeg nvjpeg2k - <exe>`) is bound by executable filename (e.g., `mpv.exe`) so moving or renaming the player folder preserves the setting from the first launch, and is verified in a fresh DRS session. Options: `-nvapi_pstate` (`1` MaxPerf default, `0` Adaptive, `-1` disabled) and `-nvapi_restore` (`0` keep on close default, `1` restore previous setting on close).
 6. **`libavcodec/libvvdec.c`** (from `patches/ffmpeg-9.0.2-libvvdec.patch`):
    Integration of [Fraunhofer HHI VVdeC](https://github.com/fraunhoferhhi/vvdec) as a software H.266/VVC decoder (`libvvdec`). This is the official Fraunhofer patch (`v9-libvvdec.patch`) adapted for FFmpeg 9.0.2 — it registers `const FFCodec ff_libvvdec_decoder` in `allcodecs.c`, adds `--enable-libvvdec` to `configure`, and links via `pkg-config libvvdec`. Build VVdeC from source first (`-DBUILD_SHARED_LIBS=ON -DVVDEC_ENABLE_LINK_TIME_OPT=OFF`) and install to sysroot before running FFmpeg configure.
 
