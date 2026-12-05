@@ -89,7 +89,6 @@ MPV-AC4-nvJPEG2000-Windows-x64/
 │   └── mpv-uninstall.bat
 ├── fonts/
 ├── mpv/
-├── portable_config/
 ├── script-opts/
 ├── scripts/
 ├── shaders/
@@ -101,7 +100,7 @@ MPV-AC4-nvJPEG2000-Windows-x64/
 └── *.dll
 ```
 
-`portable_config/`, `script-opts/`, `scripts/`, `fonts/`, and `shaders/` are user-customizable directories. The exact contents of a release archive should be verified in its Assets list rather than inferred from this representative layout.
+`script-opts/`, `scripts/`, `fonts/`, and `shaders/` are user-customizable directories. The exact contents of a release archive should be verified in its Assets list rather than inferred from this representative layout.
 
 ---
 
