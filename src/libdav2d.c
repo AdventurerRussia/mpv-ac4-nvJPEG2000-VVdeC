@@ -24,9 +24,6 @@
 #include <dav2d/dav2d.h>
 
 #include "libavutil/avassert.h"
-#include "libavutil/cpu.h"
-#include "libavutil/film_grain_params.h"
-#include "libavutil/hdr_dynamic_metadata.h"
 #include "libavutil/mastering_display_metadata.h"
 #include "libavutil/imgutils.h"
 #include "libavutil/opt.h"
@@ -251,10 +248,7 @@ static av_cold int libdav2d_init(AVCodecContext *c)
     s.allocator.alloc_picture_callback = libdav2d_picture_allocator;
     s.allocator.release_picture_callback = libdav2d_picture_release;
     s.frame_size_limit = c->max_pixels;
-    if (dav2d->apply_grain >= 0)
-        s.apply_grain = dav2d->apply_grain;
-    else
-        s.apply_grain = !(c->export_side_data & AV_CODEC_EXPORT_DATA_FILM_GRAIN);
+    s.apply_grain = (dav2d->apply_grain >= 0) ? dav2d->apply_grain : 1;
 
     s.all_layers = dav2d->all_layers;
     if (dav2d->operating_point >= 0)
@@ -609,7 +603,8 @@ const FFCodec ff_libdav2d_decoder = {
     FF_CODEC_RECEIVE_FRAME_CB(libdav2d_receive_frame),
     .p.capabilities = AV_CODEC_CAP_DELAY | AV_CODEC_CAP_OTHER_THREADS,
     .caps_internal  = FF_CODEC_CAP_SETS_FRAME_PROPS |
-                      FF_CODEC_CAP_AUTO_THREADS,
+                      FF_CODEC_CAP_AUTO_THREADS |
+                      FF_CODEC_CAP_INIT_CLEANUP,
     .p.priv_class   = &libdav2d_class,
     .p.wrapper_name = "libdav2d",
 };

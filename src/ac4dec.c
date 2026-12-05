@@ -804,7 +804,7 @@ static int variable_bits(GetBitContext *gb, int bits)
             value <<= bits;
             value += 1 << bits;
         }
-    } while (read_more);
+    } while (read_more && get_bits_left(gb) > 0);
 
     return value;
 }
@@ -2460,6 +2460,8 @@ static int32_t ac_decode(AC4DecodeContext *s, uint32_t cdf_low,
 
     // denormalize
     while (acs->ui_range <= acs->ui_threshold_small) {
+        if (!acs->ui_range)
+            return AVERROR_INVALIDDATA;
         /* Read a single bit from the bitstream */
         uint32_t ui_tmp1 = get_bits1(gb);
 
@@ -2615,6 +2617,11 @@ static int asf_section_data(AC4DecodeContext *s, Substream *ss, SubstreamChannel
             int sect_len_incr;
             int sect_len;
 
+            if (get_bits_left(gb) <= 0 ||
+                i >= FF_ARRAY_ELEMS(ssch->sect_start[g]) ||
+                i >= FF_ARRAY_ELEMS(ssch->sect_end[g]))
+                return AVERROR_INVALIDDATA;
+
             ssch->sect_cb[g][i] = get_bits(gb, 4);
             if (ssch->sect_cb[g][i] > 11) {
                 av_log(s->avctx, AV_LOG_ERROR, "sect_cb[%d][%d] > 11\n", g, i);
@@ -2623,13 +2630,15 @@ static int asf_section_data(AC4DecodeContext *s, Substream *ss, SubstreamChannel
             sect_len = 1;
             sect_len_incr = get_bits(gb, n_sect_bits);
             while (sect_len_incr == sect_esc_val) {
+                if (get_bits_left(gb) <= 0)
+                    return AVERROR_INVALIDDATA;
                 sect_len += sect_esc_val;
+                if (k + sect_len >= FF_ARRAY_ELEMS(ssch->sfb_cb[0]))
+                    return AVERROR_INVALIDDATA;
                 sect_len_incr = get_bits(gb, n_sect_bits);
             }
 
             sect_len += sect_len_incr;
-            av_assert2(i < FF_ARRAY_ELEMS(ssch->sect_start[g]));
-            av_assert2(i < FF_ARRAY_ELEMS(ssch->sect_end[g]));
             ssch->sect_start[g][i] = k;
             ssch->sect_end[g][i] = k + sect_len;
 
@@ -2639,6 +2648,9 @@ static int asf_section_data(AC4DecodeContext *s, Substream *ss, SubstreamChannel
                 if (ssch->sect_end[g][i] > num_sfb_48(transf_length_g)) {
                     ssch->sect_end[g][i] = num_sfb_48(transf_length_g);
                     i++;
+                    if (i >= FF_ARRAY_ELEMS(ssch->sect_start[g]) ||
+                        i >= FF_ARRAY_ELEMS(ssch->sect_end[g]))
+                        return AVERROR_INVALIDDATA;
                     ssch->sect_start[g][i] = num_sfb_48(transf_length_g);
                     ssch->sect_end[g][i] = k + sect_len;
                     ssch->sect_cb[g][i] = ssch->sect_cb[g][i-1];
@@ -4919,7 +4931,7 @@ static int further_loudness_info(AC4DecodeContext *s, SubstreamInfo *ssi)
         int prgmbndy_bit = 0;
 
         m->prgmbndy = 1;
-        while (prgmbndy_bit == 0) {
+        while (prgmbndy_bit == 0 && get_bits_left(gb) > 0) {
             m->prgmbndy <<= 1;
             prgmbndy_bit = get_bits1(gb);
         }
@@ -5098,7 +5110,7 @@ static int metadata(AC4DecodeContext *s, SubstreamInfo *ssi, int iframe)
 }
 */
 
-static void spectral_reordering(AC4DecodeContext *s, SubstreamChannel *ssch)
+static int spectral_reordering(AC4DecodeContext *s, SubstreamChannel *ssch)
 {
     float *scaled_spec = ssch->scaled_spec;
     float *spec_reord = ssch->spec_reord;
@@ -5114,7 +5126,8 @@ static void spectral_reordering(AC4DecodeContext *s, SubstreamChannel *ssch)
         const uint16_t *sfb_offset = get_sfb_offset(transf_length_g);
         int max_sfb = get_max_sfb(s, ssch, g);
 
-        av_assert2(max_sfb < get_sfb_size(transf_length_g));
+        if (max_sfb < 0 || max_sfb >= get_sfb_size(transf_length_g))
+            return AVERROR_INVALIDDATA;
 
         for (int sfb = 0; sfb < max_sfb; sfb++) {
             for (int w = 0; w < ssch->scp.num_win_in_group[g]; w++) {
@@ -5124,9 +5137,11 @@ static void spectral_reordering(AC4DecodeContext *s, SubstreamChannel *ssch)
         }
         win += ssch->scp.num_win_in_group[g];
     }
+
+    return 0;
 }
 
-static void scale_spec(AC4DecodeContext *s, int ch)
+static int scale_spec(AC4DecodeContext *s, int ch)
 {
     Substream *ss = &s->substream;
     SubstreamChannel *ssch = &ss->ssch[ch];
@@ -5134,17 +5149,21 @@ static void scale_spec(AC4DecodeContext *s, int ch)
 
     memset(ssch->scaled_spec, 0, sizeof(ssch->scaled_spec));
 
-    av_assert2(FF_ARRAY_ELEMS(ssch->scaled_spec) >= s->frame_len_base);
+    if (FF_ARRAY_ELEMS(ssch->scaled_spec) < s->frame_len_base)
+        return AVERROR_INVALIDDATA;
     for (int k = 0; k < s->frame_len_base; k++) {
         int x = ssch->quant_spec[k];
         int sfb = ssch->offset2sfb[k];
         int g = ssch->offset2g[k];
 
-        av_assert2(sfb < FF_ARRAY_ELEMS(ssch->sf_gain[g]));
-        av_assert2(g < FF_ARRAY_ELEMS(ssch->sf_gain));
-        av_assert2(FFABS(x) < FF_ARRAY_ELEMS(s->quant_lut));
+        if (g < 0 || g >= FF_ARRAY_ELEMS(ssch->sf_gain) ||
+            sfb < 0 || sfb >= FF_ARRAY_ELEMS(ssch->sf_gain[g]) ||
+            FFABS(x) >= FF_ARRAY_ELEMS(s->quant_lut))
+            return AVERROR_INVALIDDATA;
         ssch->scaled_spec[k] = ssch->sf_gain[g][sfb] * copysignf(quant_lut[FFABS(x)], x);
     }
+
+    return 0;
 }
 
 static int two_channel_processing(AC4DecodeContext *s, Substream *ss,
@@ -5622,15 +5641,19 @@ static int get_qnoise_scale_factors(AC4DecodeContext *s, Substream *ss, int ch_i
     return 0;
 }
 
-static void prepare_channel(AC4DecodeContext *s, int ch)
+static int prepare_channel(AC4DecodeContext *s, int ch)
 {
     Substream *ss = &s->substream;
     SubstreamChannel *ssch = &ss->ssch[ch];
+    int ret;
 
-    spectral_reordering(s, ssch);
+    ret = spectral_reordering(s, ssch);
+    if (ret < 0)
+        return ret;
     spectral_synthesis(s, ssch);
 
     qmf_analysis(s, ssch);
+    return 0;
 }
 
 static void aspx_processing(AC4DecodeContext *s, Substream *ss, int ch_id)
@@ -6663,8 +6686,11 @@ static int ac4_decode_frame(AVCodecContext *avctx, AVFrame *frame,
     if (get_bits_left(gb) < 0)
         av_log(s->avctx, AV_LOG_WARNING, "overread\n");
 
-    for (int ch = 0; ch < avctx->ch_layout.nb_channels; ch++)
-        scale_spec(s, ch);
+    for (int ch = 0; ch < avctx->ch_layout.nb_channels; ch++) {
+        ret = scale_spec(s, ch);
+        if (ret < 0)
+            goto error;
+    }
 
     switch (ssinfo->channel_mode) {
     case 0:
@@ -6679,8 +6705,11 @@ static int ac4_decode_frame(AVCodecContext *avctx, AVFrame *frame,
         break;
     }
 
-    for (int ch = 0; ch < avctx->ch_layout.nb_channels; ch++)
-        prepare_channel(s, ch);
+    for (int ch = 0; ch < avctx->ch_layout.nb_channels; ch++) {
+        ret = prepare_channel(s, ch);
+        if (ret < 0)
+            goto error;
+    }
 
     channels_companding(s, &s->substream, avctx->ch_layout.nb_channels);
 

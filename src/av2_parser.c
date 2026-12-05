@@ -18,6 +18,8 @@
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
  */
 
+#include <limits.h>
+
 #include "avcodec.h"
 #include "parser_internal.h"
 
@@ -59,15 +61,15 @@ static int av2_parser_parse(AVCodecParserContext *s,
         if (leb_len < 0 || pos + leb_len >= buf_size)
             break;
 
+        if (obu_size == 0 || obu_size > (size_t)(buf_size - pos - leb_len))
+            break;
+
         uint8_t hdr = buf[pos + leb_len];
         int obu_type = (hdr & 0x7c) >> 2;
         if (obu_type == AV2_OBU_CLOSED_LOOP_KF || obu_type == AV2_OBU_OPEN_LOOP_KF) {
             is_key = 1;
             break;
         }
-
-        if (obu_size == 0 || obu_size > (size_t)(buf_size - pos - leb_len))
-            break;
         pos += leb_len + (int)obu_size;
     }
 
